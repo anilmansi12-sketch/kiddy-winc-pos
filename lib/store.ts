@@ -239,8 +239,50 @@ export async function loadStoreAsync(): Promise<StoreData> {
       sb.from('meta').select('*').eq('id', 'store').maybeSingle(),
     ]);
     if (meta.error) throw meta.error;
-    // First ever run in shared mode: seed the shared database once.
-    if (products.length === 0) {
+    // Deleted-bill tombstones, fetched BEFORE any seeding decision:
+    // if any bill was ever deleted, this database has been used and
+    // must never be re-seeded (a re-seed would bring the deleted
+    // bills back with fresh createdAt dates, bypassing the tombstone
+    // check in isTombstoned()).
+    const tombstones = await getDeletedBills();
+    // First ever run in shared mode: seed the shared database ONCE.
+    //
+    // BUG (Dec 2026, phone / Vercel): the old check was just
+    // `products.length === 0`. So deleting the LAST product made the
+    // next load think the database had never been set up — and
+    // loadStoreAsync() re-seeded everything: the 6 sample products,
+    // the 3 sample customers AND the 2 sample bills (KW-1001,
+    // KW-1002, ₹2,047). deleteProduct() in shared mode ends with
+    // loadStoreAsync(), so the re-seed happened the instant the last
+    // product was deleted — "when I delete the last product,
+    // everything is coming back", including the bill.
+    //
+    // Seeding now requires ALL of these, i.e. a database that has
+    // genuinely never been used:
+    //   - every table empty (products, variants, customers, bills,
+    //     bill_items, returns, stock_ins),
+    //   - no deleted-bill tombstones, and
+    //   - the meta counters still at the values schema.sql inserts
+    //     (next_design_number 89010001, next_bill_no 1001) — the
+    //     first seed writes them forward to 89010007 / 1003 and
+    //     every later save keeps them there, so a used database
+    //     never looks fresh again. (If the meta row is missing
+    //     entirely, that is also treated as fresh — a database with
+    //     no meta row and no data at all has never been seeded.)
+    // Deleting all products / bills / customers now leaves the store
+    // empty, with nothing coming back. No schema.sql re-run is
+    // needed for this fix: it only reads the meta row that already
+    // exists. A deliberate full wipe (delete every row including
+    // meta, then re-run schema.sql) still re-seeds, as it should.
+    const neverSeeded =
+      products.length === 0 && variants.length === 0 &&
+      customers.length === 0 && bills.length === 0 &&
+      billItems.length === 0 && returns.length === 0 &&
+      stockIns.length === 0 && tombstones.length === 0 &&
+      (meta.data == null ||
+        (num(meta.data?.next_design_number, 89010001) <= 89010001 &&
+          num(meta.data?.next_bill_no, 1001) <= 1001));
+    if (neverSeeded) {
       const s = seed();
       await saveStoreAsync(s);
       return s;
@@ -263,7 +305,7 @@ export async function loadStoreAsync(): Promise<StoreData> {
     }
     // A bill that was deleted (tombstoned) and then re-created by a
     // stale whole-store save must not show up again on load.
-    const tombstones = await getDeletedBills();
+    // (tombstones were already fetched above, before the seeding check.)
     const store: StoreData = {
       products: products.map((r) => ({
         id: String(r.id), name: String(r.name), designNumber: String(r.design_number),
