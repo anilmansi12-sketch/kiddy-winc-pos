@@ -14,10 +14,13 @@ export default function CustomersPage() {
   useEffect(() => { loadStoreAsync().then(setData); }, []);
   if (!data) return <p>Loading…</p>;
   const filtered = data.customers.filter((c) => c.name.toLowerCase().includes(q.toLowerCase()) || c.mobile.includes(q));
-  function addCustomer() {
+  async function addCustomer() {
     if (!name.trim() || !mobile.trim()) { alert('Enter name and mobile'); return; }
-    const next: StoreData = { ...data!, customers: [...data!.customers, { id: uid('c'), name: name.trim(), mobile: mobile.trim(), createdAt: new Date().toISOString() }] };
-    void saveStoreAsync(next); setData(next); setName(''); setMobile('');
+    // Save against a fresh copy, not this page's snapshot: a stale
+    // snapshot saved whole used to upsert a deleted bill back.
+    const fresh = await loadStoreAsync();
+    const next: StoreData = { ...fresh, customers: [...fresh.customers, { id: uid('c'), name: name.trim(), mobile: mobile.trim(), createdAt: new Date().toISOString() }] };
+    await saveStoreAsync(next); setData(next); setName(''); setMobile('');
   }
   const sel = selected ? data.customers.find((c) => c.id === selected) : undefined;
   const history = sel ? customerBills(data, sel.mobile) : [];

@@ -92,6 +92,16 @@ create table if not exists stock_ins (
   date timestamptz not null
 );
 
+-- Deleted-bill tombstones. When a bill is deleted the app records its id
+-- here, so a later whole-store save from a stale page snapshot (a page
+-- loaded before the delete, on either phone) can never upsert that bill
+-- back into `bills` / `bill_items`. Safe to re-run: IF NOT EXISTS.
+create table if not exists deleted_bills (
+  id text primary key,
+  bill_no text not null default '',
+  deleted_at timestamptz not null default now()
+);
+
 -- Single-row counters, so two phones never generate the same design
 -- number or bill number: the app reads the row, uses the value, and
 -- writes back the next one. (Keyed by a fixed id so there is only one row.)
@@ -132,6 +142,7 @@ alter table bills enable row level security;
 alter table bill_items enable row level security;
 alter table returns enable row level security;
 alter table stock_ins enable row level security;
+alter table deleted_bills enable row level security;
 alter table meta enable row level security;
 
 drop policy if exists "anon all" on products;
@@ -141,6 +152,7 @@ drop policy if exists "anon all" on bills;
 drop policy if exists "anon all" on bill_items;
 drop policy if exists "anon all" on returns;
 drop policy if exists "anon all" on stock_ins;
+drop policy if exists "anon all" on deleted_bills;
 drop policy if exists "anon all" on meta;
 
 create policy "anon all" on products   for all to anon using (true) with check (true);
@@ -150,4 +162,5 @@ create policy "anon all" on bills      for all to anon using (true) with check (
 create policy "anon all" on bill_items for all to anon using (true) with check (true);
 create policy "anon all" on returns    for all to anon using (true) with check (true);
 create policy "anon all" on stock_ins  for all to anon using (true) with check (true);
+create policy "anon all" on deleted_bills for all to anon using (true) with check (true);
 create policy "anon all" on meta       for all to anon using (true) with check (true);

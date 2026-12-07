@@ -69,6 +69,8 @@ Why local time matters: the dates used to be compared in UTC, so a bill made at 
 
 **How to test deleting a bill:** note a product's stock in Inventory and Today's Sales, delete one of today's bills from Recent bills, confirm, and check: the bill is gone from Recent bills and Reports, Today's Sales went down by that bill's total, and the stock for each item in that bill went back up by the billed quantity.
 
+**A deleted bill reappears after deleting some products?** That was a bug, now fixed: deleting a bill used to delete the bill row, but the Products page (loaded before the delete) then saved its old copy of the whole store, which put the bill back. Now a deleted bill is recorded in a `deleted_bills` table in Supabase, no later save can bring it back, and deleting a product deletes only that product — it never re-saves bills. After updating the code, **re-run `supabase/schema.sql` once in the SQL Editor** (it is safe to re-run — it adds the `deleted_bills` table) and **redeploy to Vercel** (push to GitHub; Vercel redeploys automatically). One note: a bill that already came back before this fix has no record of being deleted, so delete it once more after the update — after that it will stay deleted.
+
 ## Features (all implemented)
 
 - **Dashboard** — Today's sales, bills generated, total products, available stock. Simple, no low-stock cards.

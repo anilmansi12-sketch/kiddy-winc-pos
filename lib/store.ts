@@ -105,9 +105,127 @@ export function getLastSupabaseError(): string | null {
   return lastSupabaseLoadError;
 }
 
+// ---------------------------------------------------------------------------
+// Deleted-bill tombstones — why a deleted bill used to come back.
+// ---------------------------------------------------------------------------
+// Root cause (Dec 2026, phone / Vercel, shared Supabase mode): deleteBill()
+// deleted the bill row directly in Supabase, but every other save goes
+// through saveStoreAsync(), which upserts the WHOLE store from the page's
+// in-memory snapshot. A page that was loaded BEFORE the bill was deleted
+// still holds that bill in its snapshot — on the phone, Next.js reuses
+// the cached Products page (useEffect runs only on mount), so after
+// deleting a bill on the Dashboard and then deleting a product, the
+// Products page's stale snapshot was saved whole and the bill (and its
+// bill_items) were upserted straight back into Supabase. The same could
+// happen from any stale page (add/edit product, add customer) and from
+// the other phone. The bill was never "not deleted" — it was deleted,
+// then re-created by the next whole-store save.
+//
+// Fix, in layers (so no single layer has to be perfect):
+//  1. deleteBill() records the deleted bill in a `deleted_bills` table
+//     in Supabase (and in localStorage on this phone) — a tombstone.
+//  2. saveStoreAsync() strips tombstoned bills (and their items) from
+//     any snapshot BEFORE upserting, and deletes their bill_items, so
+//     a stale snapshot can never resurrect them. It also deletes any
+//     tombstoned bill row still in Supabase via delNotIn('bills').
+//  3. loadStoreAsync() hides tombstoned bills, so a bill that somehow
+//     got re-created is not shown again.
+//  4. deleteProduct() (new) deletes only the product/variants directly
+//     in Supabase and never calls saveStoreAsync() — deleting a product
+//     can no longer touch bills at all.
+// A tombstone only applies to a bill created BEFORE the delete
+// (bill.createdAt <= deletedAt), so if the database is ever wiped and
+// re-seeded with the same sample bill ids, the fresh seed bills (created
+// after the tombstone) are not wrongly hidden. If the `deleted_bills`
+// table does not exist yet (the user has not re-run schema.sql), every
+// tombstone call fails silently and layers 4 + the fresh reload in the
+// Products/Customers pages still stop the reported bug.
+
+export interface DeletedBill {
+  id: string;
+  billNo: string;
+  deletedAt: string;
+}
+
+const DELETED_BILLS_KEY = 'kiddy-winc-deleted-bills-v1';
+
+function localTombstones(): DeletedBill[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(DELETED_BILLS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as DeletedBill[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
+
+function saveLocalTombstone(t: DeletedBill): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const list = localTombstones().filter((x) => x.id !== t.id);
+    list.push(t);
+    localStorage.setItem(DELETED_BILLS_KEY, JSON.stringify(list));
+  } catch { /* localStorage unavailable — shared tombstone still applies */ }
+}
+
+/** All known deleted bills: the shared table (if it exists) plus this
+ *  phone's local list. Never throws — a missing table just means []. */
+async function getDeletedBills(): Promise<DeletedBill[]> {
+  const local = localTombstones();
+  const sb = getSupabase();
+  if (!sb) return local;
+  try {
+    const { data, error } = await sb.from('deleted_bills').select('id,bill_no,deleted_at');
+    if (error) throw error;
+    const shared: DeletedBill[] = (data ?? []).map((r) => ({
+      id: String(r.id), billNo: String(r.bill_no ?? ''), deletedAt: String(r.deleted_at ?? ''),
+    }));
+    const byId = new Map<string, DeletedBill>();
+    for (const t of [...local, ...shared]) byId.set(t.id, t);
+    return [...byId.values()];
+  } catch (e) {
+    // Table does not exist yet (schema.sql not re-run) — fall back to
+    // the local list; deleting a product still cannot resurrect a bill
+    // because deleteProduct() never re-saves bills (layer 4).
+    console.warn('deleted_bills lookup failed (table may not exist yet):', e);
+    return local;
+  }
+}
+
+/** Record a deleted bill as a tombstone, shared + local. Never throws. */
+async function recordDeletedBill(billId: string, billNo: string): Promise<void> {
+  const t: DeletedBill = { id: billId, billNo, deletedAt: new Date().toISOString() };
+  saveLocalTombstone(t);
+  const sb = getSupabase();
+  if (!sb) return;
+  try {
+    const { error } = await sb.from('deleted_bills').upsert({
+      id: billId, bill_no: billNo, deleted_at: t.deletedAt,
+    });
+    if (error) throw error;
+  } catch (e) {
+    console.warn('Could not record deleted bill in Supabase (deleted_bills table may not exist yet — re-run supabase/schema.sql):', e);
+  }
+}
+
+function isTombstoned(bill: Bill, tombstones: DeletedBill[]): boolean {
+  const t = tombstones.find((x) => x.id === bill.id);
+  if (!t) return false;
+  if (!t.deletedAt) return true;
+  const created = Date.parse(bill.createdAt || bill.date || '');
+  return Number.isNaN(created) || created <= Date.parse(t.deletedAt);
+}
+
+/** Remove tombstoned bills from a store snapshot (bills only — the
+ *  products, customers, stock etc. in the snapshot are kept). */
+function stripDeletedBills(data: StoreData, tombstones: DeletedBill[]): StoreData {
+  if (!tombstones.length) return data;
+  return { ...data, bills: data.bills.filter((b) => !isTombstoned(b, tombstones)) };
+}
+
 export async function loadStoreAsync(): Promise<StoreData> {
   const sb = getSupabase();
-  if (!sb) return loadStore();
+  if (!sb) return stripDeletedBills(loadStore(), localTombstones());
   lastSupabaseLoadError = null;
   try {
     const [products, variants, customers, bills, billItems, returns, stockIns, meta] = await Promise.all([
@@ -143,7 +261,10 @@ export async function loadStoreAsync(): Promise<StoreData> {
       });
       itemsByBill.set(bid, list);
     }
-    return {
+    // A bill that was deleted (tombstoned) and then re-created by a
+    // stale whole-store save must not show up again on load.
+    const tombstones = await getDeletedBills();
+    const store: StoreData = {
       products: products.map((r) => ({
         id: String(r.id), name: String(r.name), designNumber: String(r.design_number),
         category: r.category as Product['category'], colour: String(r.colour ?? '-'),
@@ -180,6 +301,7 @@ export async function loadStoreAsync(): Promise<StoreData> {
       nextDesignNumber: num(meta.data?.next_design_number, 89010007),
       nextBillNo: num(meta.data?.next_bill_no, 1003),
     };
+    return stripDeletedBills(store, tombstones);
   } catch (e) {
     // Shared DB unreachable (offline / wrong keys / wrong URL): fall back
     // to local data so the shop can keep billing, and surface the error
@@ -187,7 +309,7 @@ export async function loadStoreAsync(): Promise<StoreData> {
     // the data shown is local only instead of claiming "Shared database".
     console.error('Supabase load failed, using local data:', e);
     lastSupabaseLoadError = sbMessage(e);
-    return loadStore();
+    return stripDeletedBills(loadStore(), localTombstones());
   }
 }
 
@@ -195,7 +317,19 @@ export async function loadStoreAsync(): Promise<StoreData> {
  *  or to localStorage when Supabase is not configured. */
 export async function saveStoreAsync(data: StoreData): Promise<void> {
   const sb = getSupabase();
-  if (!sb) { saveStore(data); return; }
+  if (!sb) { saveStore(stripDeletedBills(data, localTombstones())); return; }
+  // Strip tombstoned bills BEFORE upserting anything: a stale snapshot
+  // (a page loaded before a bill was deleted) must never re-create a
+  // deleted bill or its bill_items in Supabase. A new bill is never
+  // tombstoned, so genuine new bills are still saved.
+  const tombstones = await getDeletedBills();
+  const clean = stripDeletedBills(data, tombstones);
+  if (tombstones.length) {
+    const tombIds = tombstones.map((t) => t.id);
+    const { error } = await sb.from('bill_items').delete().in('bill_id', tombIds);
+    if (error) console.warn('Could not delete bill_items of deleted bills:', error);
+  }
+  data = clean;
   const delNotIn = async (table: string, ids: string[]) => {
     // Delete rows whose id is not in the current data (e.g. deleted product).
     const { data: existing } = await sb.from(table).select('id');
@@ -314,7 +448,7 @@ export async function commitStoreWithStock(
     }),
   });
   if (!isSupabaseConfigured()) {
-    const out = applyLocally(next);
+    const out = stripDeletedBills(applyLocally(next), localTombstones());
     saveStore(out);
     return out;
   }
@@ -458,13 +592,14 @@ export async function deleteBill(data: StoreData, billId: string): Promise<Delet
 
   // Local mode: change quantities in the local copy and save.
   if (!isSupabaseConfigured()) {
-    const out: StoreData = {
+    saveLocalTombstone({ id: billId, billNo: bill.billNo, deletedAt: new Date().toISOString() });
+    const out: StoreData = stripDeletedBills({
       ...next,
       variants: next.variants.map((v) => {
         const a = adjustments.find((x) => x.variantId === v.id);
         return a ? { ...v, quantity: Math.max(0, v.quantity + a.delta) } : v;
       }),
-    };
+    }, localTombstones());
     saveStore(out);
     return { data: out, stockRestored: true };
   }
@@ -484,6 +619,10 @@ export async function deleteBill(data: StoreData, billId: string): Promise<Delet
     console.error('Delete bill: could not delete bill from Supabase:', billErr);
     throw deleteSupabaseError(billErr);
   }
+  // Record the tombstone NOW, before anything else can re-save this
+  // bill: any later whole-store save (stale page, other phone) will
+  // strip this bill from its snapshot instead of upserting it back.
+  await recordDeletedBill(billId, bill.billNo);
   // Stock restore is best-effort now: a failure here must not undo the delete.
   const restored = new Set<string>();
   let stockError: string | undefined;
@@ -505,6 +644,42 @@ export async function deleteBill(data: StoreData, billId: string): Promise<Delet
   saveStore(localNext);
   const reloaded = await loadStoreAsync();
   return { data: reloaded, stockRestored, stockError };
+}
+
+/**
+ * Delete a product and all its sizes (variants).
+ * - Shared mode: deletes the variants and the product directly in
+ *   Supabase and then re-loads from Supabase. It NEVER calls
+ *   saveStoreAsync(), so it cannot re-save — and therefore cannot
+ *   resurrect — any bill, however stale the page's snapshot is.
+ *   This is the fix for "deleted bill reappears after I delete some
+ *   products" on the phone: the old code saved the whole store from
+ *   the Products page's stale snapshot, upserting the deleted bill
+ *   back into Supabase.
+ * - Local mode: filters the product/variants out of the local copy.
+ * Bills, customers and returns are untouched. Returns the store state
+ * to show on screen. Throws on a Supabase error.
+ */
+export async function deleteProduct(data: StoreData, productId: string): Promise<StoreData> {
+  if (!isSupabaseConfigured()) {
+    // Strip tombstoned bills from the (possibly stale) snapshot first:
+    // building the result from the raw snapshot would re-save a bill
+    // that was deleted earlier — the exact bug this fix addresses.
+    const clean = stripDeletedBills(data, localTombstones());
+    const out: StoreData = {
+      ...clean,
+      products: clean.products.filter((p) => p.id !== productId),
+      variants: clean.variants.filter((v) => v.productId !== productId),
+    };
+    saveStore(out);
+    return out;
+  }
+  const sb = getSupabase()!;
+  const { error: vErr } = await sb.from('variants').delete().eq('product_id', productId);
+  if (vErr) throw new Error(`Could not delete the product's sizes from Supabase (${sbMessage(vErr)}).`);
+  const { error: pErr } = await sb.from('products').delete().eq('id', productId);
+  if (pErr) throw new Error(`Could not delete the product from Supabase (${sbMessage(pErr)}).`);
+  return loadStoreAsync();
 }
 
 export function nextDesign(data: StoreData): string {

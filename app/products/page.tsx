@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { loadStoreAsync, saveStoreAsync } from '../../lib/store';
+import { loadStoreAsync, saveStoreAsync, deleteProduct } from '../../lib/store';
 import { SIZE_ORDER, generateSerialNumber } from '../../lib/serial';
 import { uid } from '../../lib/serial';
 import type { Category, Product, StoreData, Variant } from '../../lib/types';
@@ -21,30 +21,47 @@ export default function ProductsPage() {
   useEffect(() => { loadStoreAsync().then(setData); }, []);
   if (!data) return <p>Loading…</p>;
 
-  function refresh(d: StoreData) { void saveStoreAsync(d); setData({ ...d }); }
+  // Save a change against a FRESH copy from Supabase, not this page's
+  // snapshot: the page may have been loaded before a bill was deleted
+  // (on this phone or the other one), and saving its stale snapshot
+  // whole used to upsert the deleted bill back into Supabase.
+  async function applyChange(fn: (fresh: StoreData) => StoreData) {
+    const fresh = await loadStoreAsync();
+    const next = fn(fresh);
+    await saveStoreAsync(next);
+    setData({ ...next });
+  }
 
   // Option A: design number is NEVER typed by the user. It is generated here.
-  function addProduct() {
+  async function addProduct() {
     if (!name.trim()) { alert('Enter product name'); return; }
-    const designNumber = String(data!.nextDesignNumber).padStart(8, '0');
+    const fresh = await loadStoreAsync();
+    const designNumber = String(fresh.nextDesignNumber).padStart(8, '0');
     const id = uid('p');
     const product: Product = { id, name: name.trim(), designNumber, category, colour: colour.trim() || '-', purchasePrice: Number(purchase) || 0, sellingPrice: Number(selling) || 0, createdAt: new Date().toISOString() };
     const variants: Variant[] = sizes.map((size) => ({ id: uid('v'), productId: id, size, barcode: generateSerialNumber(designNumber, size), quantity: Number(qtyMap[size]) || 0 }));
-    const next: StoreData = { ...data!, products: [...data!.products, product], variants: [...data!.variants, ...variants], nextDesignNumber: data!.nextDesignNumber + 1 };
-    refresh(next);
+    const next: StoreData = { ...fresh, products: [...fresh.products, product], variants: [...fresh.variants, ...variants], nextDesignNumber: fresh.nextDesignNumber + 1 };
+    await saveStoreAsync(next);
+    setData({ ...next });
     alert(`Product added. Design number auto-generated: ${designNumber}. QR serial numbers: ${variants.map((v) => `${v.size}=${v.barcode}`).join(', ')}`);
     setName(''); setColour(''); setPurchase(''); setSelling(''); setSizes(['S', 'M', 'L']); setQtyMap({ S: '5', M: '5', L: '5' });
   }
 
-  function deleteProduct(id: string) {
+  async function onDeleteProduct(id: string) {
     if (!confirm('Delete this product and all its sizes?')) return;
-    const d = data!;
-    refresh({ ...d, products: d.products.filter((p) => p.id !== id), variants: d.variants.filter((v) => v.productId !== id) });
+    try {
+      // Deletes only the product/variants directly in Supabase and
+      // re-loads — it never re-saves bills, so a deleted bill cannot
+      // come back when a product is deleted.
+      setData(await deleteProduct(data!, id));
+    } catch (e) {
+      console.error('Delete product failed:', e);
+      alert(e instanceof Error ? e.message : 'Could not delete the product — please try again.');
+    }
   }
 
   function saveEdit(p: Product) {
-    const d = data!;
-    refresh({ ...d, products: d.products.map((x) => x.id === p.id ? p : x) });
+    void applyChange((fresh) => ({ ...fresh, products: fresh.products.map((x) => x.id === p.id ? p : x) }));
     setEditId(null);
   }
 
@@ -91,7 +108,7 @@ export default function ProductsPage() {
             <td>
               <button className="btn small secondary" onClick={() => setDetail(p)}>View</button>{' '}
               {editing ? <button className="btn small" onClick={() => saveEdit(p)}>Save</button> : <button className="btn small secondary" onClick={() => setEditId(p.id)}>Edit</button>}{' '}
-              <button className="btn small danger" onClick={() => deleteProduct(p.id)}>Delete</button>
+              <button className="btn small danger" onClick={() => onDeleteProduct(p.id)}>Delete</button>
             </td></tr>;
         })}</tbody></table>
         {filtered.length === 0 && <p className="muted">No products match.</p>}
