@@ -29,8 +29,12 @@ export default function StockInPage() {
     if (!found) return;
     const n = Number(qty);
     if (!n || n <= 0) { setMsg('Enter a quantity received'); return; }
-    // Stock is added atomically by commitStoreWithStock (+n, this size only).
-    const next: StoreData = { ...data!, stockIns: [{ id: uid('s'), variantId: found.variantId, productName: found.productName, designNumber: found.designNumber, size: found.size, qty: n, date: new Date().toISOString() }, ...data!.stockIns] };
+    // Save against a FRESH copy from Supabase, not this page's snapshot:
+    // the page may have been loaded before a bill was deleted (on this
+    // phone or the other one), and saving its stale snapshot whole used
+    // to upsert the deleted bill back into Supabase.
+    const fresh = await loadStoreAsync();
+    const next: StoreData = { ...fresh, stockIns: [{ id: uid('s'), variantId: found.variantId, productName: found.productName, designNumber: found.designNumber, size: found.size, qty: n, date: new Date().toISOString() }, ...fresh.stockIns] };
     setData(await commitStoreWithStock(next, [{ variantId: found.variantId, delta: n }]));
     setMsg(`Added ${n} to ${found.productName} (${found.size}). New stock: ${found.qty + n}. Other sizes unchanged.`);
     setFound({ ...found, qty: found.qty + n }); setQty('');

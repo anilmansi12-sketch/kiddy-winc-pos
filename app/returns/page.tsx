@@ -23,8 +23,12 @@ export default function ReturnsPage() {
     if (!bill) return;
     const item = bill.items[itemIdx];
     const qty = 1;
-    // Stock is restored atomically by commitStoreWithStock (+1).
-    const next: StoreData = { ...data!, returns: [{ id: uid('r'), billId: bill.id, billNo: bill.billNo, variantId: item.variantId, productName: item.name, size: item.size, qty, amount: item.lineTotal, date: new Date().toISOString(), kind }, ...data!.returns] };
+    // Save against a FRESH copy from Supabase, not this page's snapshot:
+    // the page may have been loaded before a bill was deleted (on this
+    // phone or the other one), and saving its stale snapshot whole used
+    // to upsert the deleted bill back into Supabase.
+    const fresh = await loadStoreAsync();
+    const next: StoreData = { ...fresh, returns: [{ id: uid('r'), billId: bill.id, billNo: bill.billNo, variantId: item.variantId, productName: item.name, size: item.size, qty, amount: item.lineTotal, date: new Date().toISOString(), kind }, ...fresh.returns] };
     setData(await commitStoreWithStock(next, [{ variantId: item.variantId, delta: qty }]));
     setMsg(kind === 'return' ? `Returned 1 x ${item.name} (${item.size}). Stock restored. Amount ${inr(item.lineTotal)} recorded as return.` : `Exchanged 1 x ${item.name} (${item.size}). Stock restored. Now make a separate New Bill for the replacement product — stock will update for that bill too.`);
   }

@@ -64,21 +64,25 @@ export default function BillPage() {
     }
     const billNo = `KW-${data!.nextBillNo}`;
     const bill: Bill = { id: uid('b'), billNo, date: new Date().toISOString(), customerName: custName.trim(), customerMobile: custMobile.trim(), items, subtotal: totals.subtotal, totalDiscount: totals.totalDiscount, total: totals.total, paymentMethod: payment, createdAt: new Date().toISOString() };
-    // Stock is NOT changed here — commitStoreWithStock() below applies
-    // it atomically in the shared database (-qty per item), so two phones
-    // selling the same size at the same moment cannot oversell it.
-    // Save / update customer (repeat customer tracking)
-    let customers = data!.customers;
+    // Save against a FRESH copy from Supabase, not this page's snapshot:
+    // the page may have been loaded before a bill was deleted (on this
+    // phone or the other one), and saving its stale snapshot whole used
+    // to upsert the deleted bill back into Supabase. Use the fresh
+    // nextBillNo too, so two phones cannot generate the same bill number.
+    const fresh = await loadStoreAsync();
+    const freshBillNo = `KW-${fresh.nextBillNo}`;
+    const freshBill: Bill = { ...bill, billNo: freshBillNo };
+    let customers = fresh.customers;
     if (custMobile.trim() && !customers.some((c) => c.mobile === custMobile.trim())) {
       customers = [...customers, { id: uid('c'), name: custName.trim() || 'Customer', mobile: custMobile.trim(), createdAt: new Date().toISOString() }];
     }
-    const next: StoreData = { ...data!, customers, bills: [bill, ...data!.bills], nextBillNo: data!.nextBillNo + 1 };
+    const next: StoreData = { ...fresh, customers, bills: [freshBill, ...fresh.bills], nextBillNo: fresh.nextBillNo + 1 };
     setData(await commitStoreWithStock(next, items.map((it) => ({ variantId: it.variantId, delta: -it.qty }))));
-    setLastBill(bill);
+    setLastBill(freshBill);
     setItems([]); setCustName(''); setCustMobile('');
-    setMsg(`Bill ${billNo} saved — ${inr(bill.total)} by ${payment}. Stock updated.`);
+    setMsg(`Bill ${freshBillNo} saved — ${inr(freshBill.total)} by ${payment}. Stock updated.`);
     // Optional Supabase upload; falls back to browser download if not configured.
-    const url = await uploadBillPdfToSupabase(bill);
+    const url = await uploadBillPdfToSupabase(freshBill);
     setSavedPdfUrl(url);
   }
 
